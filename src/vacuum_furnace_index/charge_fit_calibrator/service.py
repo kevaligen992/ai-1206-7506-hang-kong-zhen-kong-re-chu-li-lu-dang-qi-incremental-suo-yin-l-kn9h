@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal, getcontext
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING, Iterable, Sequence
 
 from .contracts import (
     BatchScoreRequest,
@@ -13,6 +13,9 @@ from .contracts import (
     RequestScoreResult,
     WelfordColumnSummary,
 )
+
+if TYPE_CHECKING:
+    from ..rule_switch.contracts import RuleBundle
 
 FEATURE_KEYS = (
     "thermal_match",
@@ -107,7 +110,33 @@ class ChargeFitCalibratorService:
         self.temperature = max(1e-4, float(temperature))
         self.welford_eps = max(1e-12, float(welford_eps))
 
-    def score_single_request(self, request: BatchScoreRequest) -> RequestScoreResult:
+    def update_params(
+        self,
+        feature_weights: dict[str, float] | None = None,
+        calibrator_temperature: float | None = None,
+        welford_eps: float | None = None,
+        temperature: float | None = None,
+    ) -> None:
+        """Publish a new calibration rule bundle (used by switch/rollback)."""
+        if feature_weights is not None:
+            merged = dict(self.feature_weights)
+            merged.update({str(k): float(v) for k, v in feature_weights.items()})
+            self.feature_weights = merged
+        effective_temperature = calibrator_temperature if calibrator_temperature is not None else temperature
+        if effective_temperature is not None:
+            if not math.isfinite(float(effective_temperature)) or float(effective_temperature) <= 0.0:
+                raise ValueError("calibrator temperature must be positive finite")
+            self.temperature = max(1e-4, float(effective_temperature))
+        if welford_eps is not None:
+            if not math.isfinite(float(welford_eps)) or float(welford_eps) <= 0.0:
+                raise ValueError("welford_eps must be positive finite")
+            self.welford_eps = max(1e-12, float(welford_eps))
+
+    def score_single_request(
+        self,
+        request: BatchScoreRequest,
+        rule_bundle: "RuleBundle | None" = None,
+    ) -> RequestScoreResult:
         # Strictly strip pad rows before computing any column statistics
         valid_rows: list[CandidateFeatureRow] = [row for row in request.rows if not row.is_pad]
         pad_count = len(request.rows) - len(valid_rows)
@@ -120,13 +149,19 @@ class ChargeFitCalibratorService:
                 column_stats=(),
             )
 
+        # Pin calibration parameters to the same rule bundle that produced the
+        # candidate list, so a concurrent rule switch cannot mix versions.
+        feature_weights = rule_bundle.feature_weights if rule_bundle is not None else self.feature_weights
+        temperature = rule_bundle.calibrator_temperature if rule_bundle is not None else self.temperature
+        welford_eps = rule_bundle.welford_eps if rule_bundle is not None else self.welford_eps
+
         z_by_feature: dict[str, list[float]] = {}
         stats_list: list[WelfordColumnSummary] = []
         for feat in FEATURE_KEYS:
             col_vals = [float(getattr(row, feat)) for row in valid_rows]
             z_vals, col_summary = welford_single_pass_zscore(
                 col_vals,
-                eps=self.welford_eps,
+                eps=welford_eps,
                 feature_name=feat,
             )
             z_by_feature[feat] = z_vals
@@ -135,12 +170,12 @@ class ChargeFitCalibratorService:
         raw_utilities: list[float] = []
         for idx, row in enumerate(valid_rows):
             weighted_z = sum(
-                float(self.feature_weights.get(feat, 0.0)) * z_by_feature[feat][idx]
+                float(feature_weights.get(feat, 0.0)) * z_by_feature[feat][idx]
                 for feat in FEATURE_KEYS
             )
             raw_utilities.append(weighted_z + 2.5 * row.rrf_prior)
 
-        probs = shifted_softmax(raw_utilities, temperature=self.temperature)
+        probs = shifted_softmax(raw_utilities, temperature=temperature)
         scored: list[CalibratedCandidateScore] = []
         for idx, row in enumerate(valid_rows):
             z_map = {feat: z_by_feature[feat][idx] for feat in FEATURE_KEYS}

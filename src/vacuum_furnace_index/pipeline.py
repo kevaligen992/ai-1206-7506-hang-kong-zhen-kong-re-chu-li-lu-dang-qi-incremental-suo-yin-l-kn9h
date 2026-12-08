@@ -18,6 +18,7 @@ from .furnace_search_eval import FurnaceSearchEvalService
 from .gen_wal_store import FurnaceWalStore
 from .leakrate_revoker import LeakRateIncident, LeakRateRevokerService
 from .quench_slot_search import QuenchSearchQuery, QuenchSlotSearchService
+from .rule_switch import RuleSwitchService
 from .tempzone_bitmap_idx import TempZoneBitmapIndexService
 from .vac_publish_ledger import VacPublishLedgerService
 
@@ -72,19 +73,26 @@ class VacuumFurnaceOrchestrator:
             welford_eps=float(self.policy.get("welford_eps", 1e-8)),
         )
         self.ledger = VacPublishLedgerService(initial_config_hash="init")
+        # The vault keeps the FULL policy mapping so every generation snapshot
+        # can restore leak limit, recall weights and calibration parameters.
         self.gen_vault = FurnaceGenVaultService(
             wal_store=self.wal_store,
             bitmap_index=self.bitmap_index,
             search_service=self.search_service,
             ledger_service=self.ledger,
             revoker_service=self.revoker,
-            policy_params={
-                "policy_version": self.policy.get("policy_version", "2026.12-vac-v1"),
-                "max_leak_rate_pa_per_h": self.policy.get("max_leak_rate_pa_per_h", 0.67),
-                "rrf_k": self.policy.get("rrf_k", 60),
-                "hotzone_weight": self.policy.get("hotzone_weight", 0.62),
-                "sparse_weight": self.policy.get("sparse_weight", 0.38),
-            },
+            policy_params=dict(self.policy),
+        )
+        self.rule_switch = RuleSwitchService(
+            delta_stream=self.delta_stream,
+            revoker=self.revoker,
+            bitmap_index=self.bitmap_index,
+            search_service=self.search_service,
+            calibrator=self.calibrator,
+            gen_vault=self.gen_vault,
+            ledger=self.ledger,
+            wal_store=self.wal_store,
+            initial_policy=self.policy,
         )
         self.evaluator = FurnaceSearchEvalService(k=5)
 
@@ -111,6 +119,15 @@ class VacuumFurnaceOrchestrator:
         }
 
     def ingest_deltas(
+        self,
+        records: list[dict[str, Any]],
+        expected_version: int | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        with self.rule_switch.lock:
+            return self._ingest_deltas_impl(records, expected_version, label)
+
+    def _ingest_deltas_impl(
         self,
         records: list[dict[str, Any]],
         expected_version: int | None = None,
@@ -154,6 +171,14 @@ class VacuumFurnaceOrchestrator:
         incident_payload: dict[str, Any],
         expected_version: int | None = None,
     ) -> dict[str, Any]:
+        with self.rule_switch.lock:
+            return self._revoke_leak_incident_impl(incident_payload, expected_version)
+
+    def _revoke_leak_incident_impl(
+        self,
+        incident_payload: dict[str, Any],
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
         incident = LeakRateIncident(
             incident_id=str(incident_payload.get("incident_id", "")).strip() or "INC-UNNAMED",
             furnace_id=str(incident_payload.get("furnace_id", "")).strip(),
@@ -192,6 +217,29 @@ class VacuumFurnaceOrchestrator:
         fixture_type: str = "",
         top_k: int = 5,
     ) -> dict[str, Any]:
+        # Hold the rule consistency lock for the whole retrieve + calibrate
+        # composite so a concurrent switch cannot swap rules mid-request.
+        with self.rule_switch.lock:
+            return self._search_slots_impl(
+                alloy_code=alloy_code,
+                target_temp_c=target_temp_c,
+                required_vacuum_pa=required_vacuum_pa,
+                quench_gas=quench_gas,
+                process_route=process_route,
+                fixture_type=fixture_type,
+                top_k=top_k,
+            )
+
+    def _search_slots_impl(
+        self,
+        alloy_code: str,
+        target_temp_c: float,
+        required_vacuum_pa: float,
+        quench_gas: str,
+        process_route: str = "",
+        fixture_type: str = "",
+        top_k: int = 5,
+    ) -> dict[str, Any]:
         canon_alloy = self.delta_stream.fold_alloy_alias(alloy_code)
         canon_proc = self.delta_stream.fold_process_alias(process_route) if process_route else ""
         gas_norm = quench_gas.strip().upper()
@@ -201,6 +249,12 @@ class VacuumFurnaceOrchestrator:
             gas_norm = "He"
 
         cur = self.gen_vault.current_state()
+        # Pin the published rule bundle to the generation hash read under the
+        # same lock; candidate list and calibration scores share this bundle.
+        pinned_rules = self.rule_switch.current_bundle().bind(
+            config_hash=cur.config_hash,
+            version_seq=cur.version_seq,
+        )
         query = QuenchSearchQuery(
             target_temp_c=float(target_temp_c),
             required_vacuum_pa=float(required_vacuum_pa),
@@ -210,7 +264,11 @@ class VacuumFurnaceOrchestrator:
             fixture_type=fixture_type.strip().upper(),
             top_k=max(1, int(top_k)),
         )
-        search_resp = self.search_service.search(query, config_hash=cur.config_hash)
+        search_resp = self.search_service.search(
+            query,
+            config_hash=pinned_rules.config_hash,
+            rule_bundle=pinned_rules,
+        )
         rows = tuple(
             CandidateFeatureRow(
                 slot_id=cand.slot_id,
@@ -224,7 +282,8 @@ class VacuumFurnaceOrchestrator:
             for cand in search_resp.candidates
         )
         cal_res = self.calibrator.score_single_request(
-            BatchScoreRequest(request_id="req-live", rows=rows)
+            BatchScoreRequest(request_id="req-live", rows=rows),
+            rule_bundle=pinned_rules,
         )
         return {
             "canonical_alloy": canon_alloy,
@@ -232,6 +291,9 @@ class VacuumFurnaceOrchestrator:
             "config_hash": cur.config_hash,
             "gen_label": cur.gen_label,
             "version_seq": cur.version_seq,
+            "rule_fingerprint": pinned_rules.rule_fingerprint,
+            "rule_revision": pinned_rules.rule_revision,
+            "rule": pinned_rules.to_dict(),
             "search_cache_hit": search_resp.cache_hit,
             "revoked_filtered_count": search_resp.revoked_filtered_count,
             "rrf_candidates": [c.to_dict() for c in search_resp.candidates],
@@ -239,16 +301,74 @@ class VacuumFurnaceOrchestrator:
         }
 
     def rollback(self, target_version: int, expected_version: int | None = None) -> dict[str, Any]:
-        cur = self.gen_vault.current_state()
-        ver = cur.version_seq if expected_version is None else int(expected_version)
-        res = self.gen_vault.rollback_to_version(expected_version=ver, target_version=target_version)
-        return res.to_dict()
+        """Roll back a generation and restore its old leak limit/weights/calibration.
+
+        The returned document is the verifiable ``RULE_ROLLBACK`` receipt (which
+        also embeds the raw generation transition under ``generation``).
+        """
+        return self.rule_switch.rollback_rules(
+            target_version=target_version,
+            expected_version=expected_version,
+            reason="orchestrator_rollback",
+        )
 
     def update_policy(self, updates: dict[str, Any], expected_version: int | None = None) -> dict[str, Any]:
-        cur = self.gen_vault.current_state()
-        ver = cur.version_seq if expected_version is None else int(expected_version)
-        res = self.gen_vault.update_policy_and_advance(expected_version=ver, policy_updates=updates)
-        return res.to_dict()
+        """Legacy policy entry point now backed by the receipt-producing switch."""
+        return self.switch_rules(policy_updates=updates, expected_version=expected_version)
+
+    def switch_rules(
+        self,
+        policy_updates: dict[str, Any] | None = None,
+        expected_version: int | None = None,
+        *,
+        reason: str = "rule_switch",
+        policy_version: str | None = None,
+        receipt_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Switch the active rule bundle and return a reconciled schedule receipt.
+
+        Tightening ``max_leak_rate_pa_per_h`` re-evaluates every existing
+        schedule: slots whose baseline leak exceeds the new limit receive
+        threshold tombstones and leave both RRF recall paths and calibration.
+        """
+        return self.rule_switch.switch_rules(
+            policy_updates=policy_updates,
+            expected_version=expected_version,
+            reason=reason,
+            policy_version=policy_version,
+            receipt_id=receipt_id,
+        )
+
+    def submit_leak_recheck(self, recheck_payload: dict[str, Any]) -> dict[str, Any]:
+        """Ingest a late leak-rate recheck and return its governed-schedule receipt."""
+        return self.rule_switch.submit_recheck(recheck_payload)
+
+    def list_rule_receipts(self, kind: str | None = None) -> list[dict[str, Any]]:
+        return self.rule_switch.list_receipts(kind=kind)
+
+    def get_rule_receipt(self, receipt_id: str) -> dict[str, Any] | None:
+        return self.rule_switch.get_receipt(receipt_id)
+
+    def verify_rule_receipt(self, receipt_id: str) -> dict[str, Any]:
+        return self.rule_switch.verify_receipt(receipt_id)
+
+    def live_queryable_slots(self) -> dict[str, Any]:
+        state = self.gen_vault.current_state()
+        bundle = self.rule_switch.current_bundle().bind(
+            config_hash=state.config_hash,
+            version_seq=state.version_seq,
+        )
+        ids = self.rule_switch.live_queryable_slot_ids()
+        return {
+            "version_seq": state.version_seq,
+            "gen_label": state.gen_label,
+            "config_hash": state.config_hash,
+            "rule_fingerprint": bundle.rule_fingerprint,
+            "max_leak_rate_pa_per_h": bundle.max_leak_rate_pa_per_h,
+            "queryable_slot_ids": list(ids),
+            "queryable_count": len(ids),
+            "revoked_slot_ids": list(self.revoker.revoked_slot_ids()),
+        }
 
     def export_ledger(self, target_path: str | Path | None = None) -> dict[str, Any]:
         path = Path(target_path) if target_path else self.ledger_export_path

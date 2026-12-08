@@ -31,3 +31,11 @@
 ## 3. 世代锁与审计哈希链契约
 - SQLite `furnace_generations` 锁定行通过 `BEGIN IMMEDIATE` 校验 `expected_version == version_seq`，不匹配则返回 `STALE_GENERATION_CONFLICT`。
 - `vac_publish_ledger` 每条记录计算 `entry_hash = SHA256(canonical_json(seq, prev_hash, event_type, config_hash, payload))`，并校验与前驱链头逐条串联一致。
+
+## 4. 规则包切换、档期回执与晚到复检契约
+- **规则包 `RuleBundle`**：一次检索/校准共用的不可变参数集，含 `max_leak_rate_pa_per_h`、`rrf_k`、`hotzone_weight`、`sparse_weight`、`ips_decay_gamma`、`ips_min_propensity`、`feature_weights`、`calibrator_temperature`、`welford_eps` 与 `policy_version`；`rule_fingerprint = SHA256(canonical_json(normalize(params)))`，与世代号/槽位集无关，回滚后同参即同指纹。
+- **收紧即退出**：切换到更小漏率上限时，对 `FurnaceDeltaStreamService.current_slots()` 全量重判，凡 `slot.leak_rate_pa_per_h > new_limit` 且无墓碑者写入 `reason=rule_threshold_tightened`、`incident_id=RULE-SWITCH:<receipt_id>` 的墓碑，并 `sync_revoked_set` 到位图与 WAL 世代；这些档期在热区倒排与稀疏融合两路召回前被过滤，校准仅消费召回候选，故同时退出排序校准。
+- **回执 `RuleSwitchReceipt`**：`receipt_hash = SHA256(canonical_json(content))`（不含回执自身台账指针）；必含 `exited_evidence`（逐档 `leak_rate/threshold_before/threshold_after/exceed_by`）、`exited_slot_ids`、`lifted_slot_ids`、`restored_slot_ids`、`queryable_slot_ids`、`exclusion_verification`（注册表/位图/墓碑三层实况）、`reconciliation.matches_live` 以及绑定 `RULE_SWITCH_COMMIT`/`RULE_ROLLBACK`/`RULE_SWITCH_RECEIPT` 台账事件的 `ledger`/`receipt_ledger`。`verify_receipt` 重算哈希、校验哈希链与事件绑定，并重新对账实时可查集。
+- **并发同版**：编排层单一 `threading.RLock` 覆盖 `search_slots` 的「读世代→检索→校准」与 `switch_rules`/`rollback_rules`/`submit_recheck` 全流程；`QuenchSlotSearchService.search(rule_bundle=...)` 与 `ChargeFitCalibratorService.score_single_request(rule_bundle=...)` 显式使用同一冻结包，响应回带 `rule_fingerprint` 与 `config_hash`。
+- **回滚恢复全套规则**：每次世代提交的历史快照 `snapshot_json.metadata.rule_bundle` 持久化完整规则映射；`rollback_to_version` 以目标版本的 `rule_bundle` 重算 `config_hash` 并下发撤单器阈值、检索融合/IPS 参数与校准参数，再恢复该版本墓碑快照与位图吊销集。
+- **晚到复检 `LeakRecheckRecord`**：范围为显式 `slot_id`（须在当前槽位注册表中）或 `furnace_id` + UTC 半开窗 `[start,end)`（复用 `half_open_windows_overlap`）；解析结果即「复检仍管哪些档期」，空范围出具 `governed_slot_ids=[]` 的可核对回执。判定一律使用处理时刻的当前 `RuleBundle` 阈值（严格 `measured > limit` 为超标）；`RecheckReceipt.alternative_evaluations` 列出同一测量在系统已知各版规则下的结论，回执 `queryable_slot_ids` 与实时 `revoker.filter_active_slots(delta_stream.current_slots())` 必须一致。

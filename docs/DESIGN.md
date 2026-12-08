@@ -14,6 +14,7 @@
 | `quench_slot_search` | 热区倒排与稀疏工装/气体双路 RRF 融合及 IPS 纠偏 | `CLI search` / `POST /api/slots/search` | `src/vacuum_furnace_index/quench_slot_search/service.py` | `tests/test_quench_slot_search.py` |
 | `charge_fit_calibrator` | Welford 单趟方差归一化与批不变性适配度打分 | `ChargeFitCalibrator.score_batch` | `src/vacuum_furnace_index/charge_fit_calibrator/service.py` | `tests/test_charge_fit_calibrator.py` |
 | `furnace_gen_vault` | SQLite WAL 乐观锁世代推进/回滚及 `config_hash` 广播失效 | `CLI epoch` / `POST /api/epoch/transition` | `src/vacuum_furnace_index/furnace_gen_vault/service.py` | `tests/test_furnace_gen_vault.py` |
+| `rule_switch` | 完整规则包切换、收紧后存量档期退出双路召回与校准、可哈希核对回执、回滚恢复全套参数、晚到漏率复检范围判定与对账 | `CLI rules` / `POST /api/rules/switch` / `POST /api/leakrate/recheck` | `src/vacuum_furnace_index/rule_switch/service.py` | `tests/test_rule_switch_receipt.py` |
 | `vac_publish_ledger` | SHA-256 哈希链审计台账与原子 `fsync+replace` 导出 | `GET /api/ledger` / `POST /api/ledger/export` | `src/vacuum_furnace_index/vac_publish_ledger/service.py` | `tests/test_vac_publish_ledger.py` |
 | `furnace_search_eval` | 离线 MRR / NDCG@k / Recall@k 评测与安全空集分桶 | `CLI eval` / `POST /api/eval/run` | `src/vacuum_furnace_index/furnace_search_eval/service.py` | `tests/test_furnace_search_eval.py` |
 
@@ -27,6 +28,9 @@
 | 混合长度候选动态补齐批推理 | 补齐位污染有效候选均值方差导致单批与多批不一致 | 严格剔除 `is_pad` 占位后按请求样本独立归约 | `src/vacuum_furnace_index/charge_fit_calibrator/service.py` | `tests/test_charge_fit_calibrator.py::TestChargeFitCalibrator::test_batch_1_matches_padded_batch_8` |
 | 热区倒排分与稀疏工装分尺度悬殊 | 原始分直接相加在放大某路千倍后完全垄断排序 | 采用纯秩倒数融合 RRF 并叠加 IPS 暴露位置纠偏 | `src/vacuum_furnace_index/quench_slot_search/service.py` | `tests/test_quench_slot_search.py::TestQuenchSlotSearch::test_rrf_invariant_under_1000x_scaling` |
 | 世代切换或策略更改后缓存陈旧 | 下游索引检索与台账摘要仍返回已撤单槽位 | 重算 `config_hash` 并校验 DAG 无环后广播失效三路缓存 | `src/vacuum_furnace_index/furnace_gen_vault/service.py` | `tests/test_furnace_gen_vault.py::TestFurnaceGenVault::test_generation_change_broadcasts_invalidation` |
+| 收紧漏率上限后存量超标档期仍被召回/校准 | 新上限只改阈值不重判存量，双路候选与校准仍含超标档期 | 切换事务内按新阈值全量重判并写 `RULE-SWITCH` 墓碑、同步位图/WAL，回执逐档列证并与实时可查集对账 | `src/vacuum_furnace_index/rule_switch/service.py` | `tests/test_rule_switch_receipt.py::TestRuleSwitchReceiptNarrative::test_tightening_evicts_existing_slots_from_recall_and_calibration` |
+| 并发检索与规则切换相撞 | 候选名单用旧规则、校准分用新规则，或回执与实际档期不符 | 编排层单一可重入锁覆盖检索+校准复合操作，检索器/校准器显式接收同一冻结 `RuleBundle`，响应回带指纹 | `src/vacuum_furnace_index/pipeline.py` / `rule_switch/service.py` | `tests/test_rule_switch_receipt.py::TestRuleSwitchConcurrency::test_concurrent_searches_and_switches_always_share_one_bundle` |
+| 回滚后晚到复检在新旧上限下结论不同 | 复检按错误版本判定，或回执声称的档期与可查集不一致 | 世代快照持久化完整 `rule_bundle`，回滚恢复上限/权重/校准；复检按当前包判定并附各版反事实结论与实时对账 | `src/vacuum_furnace_index/rule_switch/service.py` | `tests/test_rule_switch_receipt.py::TestRuleSwitchReceiptNarrative::test_late_recheck_after_rollback_uses_restored_limit_and_reconciles` |
 | 离线评估遇到空相关集或全负样本桶 | 除以零崩溃或准确率虚高掩盖零召回问题 | 独立分桶计数 `EMPTY_RELEVANT_SET` 等状态并安全归零 | `src/vacuum_furnace_index/furnace_search_eval/service.py` | `tests/test_furnace_search_eval.py::TestFurnaceSearchEval::test_empty_relevant_empty_pred_and_all_negative_buckets` |
 
 ## 4. 核心一致性与工程不变式

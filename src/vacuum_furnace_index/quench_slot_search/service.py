@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import Counter
+from typing import TYPE_CHECKING, Any
 
 from ..furnace_delta_stream.contracts import ChargeSlotDelta
 from ..leakrate_revoker import LeakRateRevokerService
@@ -14,6 +15,9 @@ from ..tempzone_bitmap_idx import (
     classify_vacuum_tier,
 )
 from .contracts import QuenchSearchCandidate, QuenchSearchQuery, QuenchSearchResponse
+
+if TYPE_CHECKING:
+    from ..rule_switch.contracts import RuleBundle
 
 
 def compute_rrf_score(
@@ -93,6 +97,8 @@ class QuenchSlotSearchService:
         rrf_k: int | None = None,
         hotzone_weight: float | None = None,
         sparse_weight: float | None = None,
+        ips_decay_gamma: float | None = None,
+        ips_min_propensity: float | None = None,
         new_config_hash: str | None = None,
     ) -> None:
         with self._lock:
@@ -102,13 +108,25 @@ class QuenchSlotSearchService:
                 self.hotzone_weight = float(hotzone_weight)
             if sparse_weight is not None:
                 self.sparse_weight = float(sparse_weight)
+            if ips_decay_gamma is not None:
+                self.ips_decay_gamma = float(ips_decay_gamma)
+            if ips_min_propensity is not None:
+                self.ips_min_propensity = float(ips_min_propensity)
             if new_config_hash:
                 self._config_hash = new_config_hash
             self._cache.clear()
 
     def _ips_debias_weight(self, exposure_pos: int) -> float:
+        return self._ips_weight_for(
+            exposure_pos,
+            gamma=self.ips_decay_gamma,
+            min_propensity=self.ips_min_propensity,
+        )
+
+    @staticmethod
+    def _ips_weight_for(exposure_pos: int, *, gamma: float, min_propensity: float) -> float:
         pos = max(1, int(exposure_pos))
-        propensity = max(self.ips_min_propensity, pos ** (-self.ips_decay_gamma))
+        propensity = max(min_propensity, pos ** (-gamma))
         # Normalize against pos=1 propensity=1.0 so lower positions get bounded boost
         return min(3.0, 1.0 / propensity)
 
@@ -159,9 +177,33 @@ class QuenchSlotSearchService:
             scores[slot.slot_id] = cosine * max(1e-9, query.sparse_scale)
         return scores
 
-    def search(self, query: QuenchSearchQuery, config_hash: str | None = None) -> QuenchSearchResponse:
+    def search(
+        self,
+        query: QuenchSearchQuery,
+        config_hash: str | None = None,
+        rule_bundle: "RuleBundle | None" = None,
+    ) -> QuenchSearchResponse:
         with self._lock:
             active_hash = config_hash or self._bitmap_index.config_hash or self._config_hash
+            # A pinned RuleBundle makes candidate ranks, RRF fusion weights, IPS
+            # debiasing and the leak-safety feature all use one rule version even
+            # when a rule switch commits concurrently in another thread.
+            eff_rrf_k = rule_bundle.rrf_k if rule_bundle is not None else self.rrf_k
+            eff_hotzone_weight = (
+                rule_bundle.hotzone_weight if rule_bundle is not None else self.hotzone_weight
+            )
+            eff_sparse_weight = (
+                rule_bundle.sparse_weight if rule_bundle is not None else self.sparse_weight
+            )
+            eff_ips_gamma = rule_bundle.ips_decay_gamma if rule_bundle is not None else self.ips_decay_gamma
+            eff_ips_min = (
+                rule_bundle.ips_min_propensity if rule_bundle is not None else self.ips_min_propensity
+            )
+            eff_max_leak = (
+                rule_bundle.max_leak_rate_pa_per_h
+                if rule_bundle is not None
+                else self._revoker.max_leak_rate_pa_per_h
+            )
             if active_hash != self._config_hash:
                 self._cache.clear()
                 self._config_hash = active_hash
@@ -219,18 +261,22 @@ class QuenchSlotSearchService:
             hot_rank_map = {s.slot_id: rank for rank, s in enumerate(hot_ranked, 1)}
             sparse_rank_map = {s.slot_id: rank for rank, s in enumerate(sparse_ranked, 1)}
 
-            max_leak = max(1e-6, self._revoker.max_leak_rate_pa_per_h)
+            max_leak = max(1e-6, eff_max_leak)
             candidates: list[QuenchSearchCandidate] = []
             for slot in pool:
                 h_rank = hot_rank_map[slot.slot_id]
                 s_rank = sparse_rank_map[slot.slot_id]
-                ips_w = self._ips_debias_weight(slot.exposure_pos)
+                ips_w = self._ips_weight_for(
+                    slot.exposure_pos,
+                    gamma=eff_ips_gamma,
+                    min_propensity=eff_ips_min,
+                )
                 rrf = compute_rrf_score(
                     hotzone_rank=h_rank,
                     sparse_rank=s_rank,
-                    rrf_k=self.rrf_k,
-                    hotzone_weight=self.hotzone_weight,
-                    sparse_weight=self.sparse_weight,
+                    rrf_k=eff_rrf_k,
+                    hotzone_weight=eff_hotzone_weight,
+                    sparse_weight=eff_sparse_weight,
                     ips_weight=ips_w,
                 )
                 thermal_feat = math.exp(-((abs(slot.hot_zone_temp_c - query.target_temp_c) / 100.0) ** 2))

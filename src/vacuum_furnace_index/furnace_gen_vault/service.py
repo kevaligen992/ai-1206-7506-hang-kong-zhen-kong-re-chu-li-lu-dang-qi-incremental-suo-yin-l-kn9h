@@ -9,6 +9,15 @@ from typing import Any, Mapping, Sequence
 from ..gen_wal_store import FurnaceWalStore
 from ..leakrate_revoker import LeakRateRevokerService
 from ..quench_slot_search import QuenchSlotSearchService
+from ..rule_switch.contracts import (
+    HOTZONE_WEIGHT_KEY,
+    IPS_GAMMA_KEY,
+    IPS_MIN_PROPENSITY_KEY,
+    LEAK_LIMIT_KEY,
+    RRF_K_KEY,
+    SPARSE_WEIGHT_KEY,
+    rule_fingerprint,
+)
 from ..tempzone_bitmap_idx import TempZoneBitmapIndexService
 from ..vac_publish_ledger import VacPublishLedgerService
 from .contracts import (
@@ -121,11 +130,31 @@ class FurnaceGenVaultService:
             "vac_publish_ledger": self._ledger.invalidate_cache(new_config_hash),
         }
 
+    def _publish_rule_params(self, policy: Mapping[str, Any], new_config_hash: str) -> None:
+        """Push the complete recall-side rule bundle into downstream services."""
+        fusion_keys = (RRF_K_KEY, HOTZONE_WEIGHT_KEY, SPARSE_WEIGHT_KEY, IPS_GAMMA_KEY, IPS_MIN_PROPENSITY_KEY)
+        if any(key in policy for key in fusion_keys):
+            self._search.update_fusion_params(
+                rrf_k=policy.get(RRF_K_KEY),
+                hotzone_weight=policy.get(HOTZONE_WEIGHT_KEY),
+                sparse_weight=policy.get(SPARSE_WEIGHT_KEY),
+                ips_decay_gamma=policy.get(IPS_GAMMA_KEY),
+                ips_min_propensity=policy.get(IPS_MIN_PROPENSITY_KEY),
+                new_config_hash=new_config_hash,
+            )
+        if self._revoker is not None and LEAK_LIMIT_KEY in policy:
+            self._revoker.update_threshold(float(policy[LEAK_LIMIT_KEY]))
+
     def update_policy_and_advance(
         self,
         expected_version: int,
         policy_updates: Mapping[str, Any],
         gen_label: str | None = None,
+        *,
+        active_slots_override: Sequence[str] | None = None,
+        revoked_slots_override: Sequence[str] | None = None,
+        event_type: str = "POLICY_GENERATION_ADVANCE",
+        metadata_extra: Mapping[str, Any] | None = None,
     ) -> GenerationTransitionResult:
         validate_stage_dag(self._stage_dag)
         cur = self._wal.read_active_generation()
@@ -133,20 +162,29 @@ class FurnaceGenVaultService:
         merged_policy.update(policy_updates)
         next_ver = cur.version_seq + 1
         next_label = gen_label or f"GEN-{next_ver:04d}"
+        active_for_commit = (
+            tuple(active_slots_override) if active_slots_override is not None else cur.active_slots
+        )
+        revoked_for_commit = (
+            tuple(revoked_slots_override) if revoked_slots_override is not None else cur.revoked_slots
+        )
         next_hash = compute_config_hash(
             policy_params=merged_policy,
             version_seq=next_ver,
             gen_label=next_label,
-            active_slots=cur.active_slots,
-            revoked_slots=cur.revoked_slots,
+            active_slots=active_for_commit,
+            revoked_slots=revoked_for_commit,
         )
+        commit_metadata: dict[str, Any] = {"event": event_type, "policy": merged_policy, "rule_bundle": merged_policy}
+        if metadata_extra:
+            commit_metadata.update(dict(metadata_extra))
         commit = self._wal.commit_generation_atomic(
             expected_version=expected_version,
             next_gen_label=next_label,
             policy_digest=next_hash,
-            active_slots=cur.active_slots,
-            revoked_slots=cur.revoked_slots,
-            metadata={"event": "POLICY_UPDATE", "policy": merged_policy},
+            active_slots=active_for_commit,
+            revoked_slots=revoked_for_commit,
+            metadata=commit_metadata,
         )
         if not commit.accepted:
             cur_hash = compute_config_hash(
@@ -173,22 +211,19 @@ class FurnaceGenVaultService:
 
         self._policy_params = merged_policy
         invalidated = self._broadcast_invalidation(next_hash)
-        if "rrf_k" in merged_policy or "hotzone_weight" in merged_policy or "sparse_weight" in merged_policy:
-            self._search.update_fusion_params(
-                rrf_k=merged_policy.get("rrf_k"),
-                hotzone_weight=merged_policy.get("hotzone_weight"),
-                sparse_weight=merged_policy.get("sparse_weight"),
-                new_config_hash=next_hash,
-            )
-        if self._revoker is not None and "max_leak_rate_pa_per_h" in merged_policy:
-            self._revoker.update_threshold(float(merged_policy["max_leak_rate_pa_per_h"]))
+        self._publish_rule_params(merged_policy, next_hash)
+        if self._revoker is not None and LEAK_LIMIT_KEY in merged_policy:
             snap = self._revoker.capture_snapshot(next_label)
             self._revoker_snapshot_by_version[commit.state.version_seq] = snap.snapshot_id
         self._ledger.record_event(
-            event_type="POLICY_GENERATION_ADVANCE",
+            event_type=event_type,
             gen_label=next_label,
             config_hash=next_hash,
-            payload={"version_seq": commit.state.version_seq, "policy_updates": dict(policy_updates)},
+            payload={
+                "version_seq": commit.state.version_seq,
+                "policy_updates": dict(policy_updates),
+                "metadata": dict(metadata_extra or {}),
+            },
         )
         return GenerationTransitionResult(
             accepted=True,
@@ -224,13 +259,17 @@ class FurnaceGenVaultService:
             active_slots=active_slots,
             revoked_slots=revoked_slots,
         )
+        commit_metadata: dict[str, Any] = dict(metadata or {})
+        # Every generation remembers the full rule bundle in force so rollback
+        # can restore leak limit, recall weights and calibration parameters.
+        commit_metadata.setdefault("rule_bundle", dict(self._policy_params))
         commit = self._wal.commit_generation_atomic(
             expected_version=expected_version,
             next_gen_label=next_label,
             policy_digest=next_hash,
             active_slots=active_slots,
             revoked_slots=revoked_slots,
-            metadata=metadata,
+            metadata=commit_metadata,
         )
         if not commit.accepted:
             cur_hash = compute_config_hash(
@@ -316,8 +355,17 @@ class FurnaceGenVaultService:
 
         next_ver = expected_version + 1
         rollback_label = f"ROLLBACK-TO-{target_version}-V{next_ver:04d}"
+        # Restore the complete rule bundle (leak limit + recall weights +
+        # calibration params) that was recorded with the target generation.
+        target_metadata = snapshot.get("metadata") or {}
+        stored_policy = target_metadata.get("rule_bundle") or target_metadata.get("policy")
+        if isinstance(stored_policy, Mapping) and dict(stored_policy):
+            restored_policy: dict[str, Any] = dict(self._policy_params)
+            restored_policy.update(dict(stored_policy))
+        else:
+            restored_policy = dict(self._policy_params)
         next_hash = compute_config_hash(
-            policy_params=self._policy_params,
+            policy_params=restored_policy,
             version_seq=next_ver,
             gen_label=rollback_label,
             active_slots=snapshot["active_slots"],
@@ -329,7 +377,11 @@ class FurnaceGenVaultService:
             policy_digest=next_hash,
             active_slots=snapshot["active_slots"],
             revoked_slots=snapshot["revoked_slots"],
-            metadata={"event": "ROLLBACK", "restored_from_version": target_version},
+            metadata={
+                "event": "ROLLBACK",
+                "restored_from_version": target_version,
+                "rule_bundle": dict(restored_policy),
+            },
         )
         if not commit.accepted:
             cur_hash = compute_config_hash(
@@ -354,6 +406,7 @@ class FurnaceGenVaultService:
                 message=commit.message,
             )
 
+        self._policy_params = restored_policy
         if self._revoker is not None:
             snap_id = self._revoker_snapshot_by_version.get(target_version)
             if snap_id is not None:
@@ -366,6 +419,7 @@ class FurnaceGenVaultService:
 
         self._bitmap.sync_revoked_set(commit.state.revoked_slots, config_hash=next_hash)
         invalidated = self._broadcast_invalidation(next_hash)
+        self._publish_rule_params(restored_policy, next_hash)
         self._ledger.record_event(
             event_type="GENERATION_ROLLBACK",
             gen_label=rollback_label,
@@ -375,6 +429,7 @@ class FurnaceGenVaultService:
                 "new_version_seq": commit.state.version_seq,
                 "restored_active_count": len(commit.state.active_slots),
                 "restored_revoked_count": len(commit.state.revoked_slots),
+                "restored_rule_fingerprint": rule_fingerprint(restored_policy),
             },
         )
         return GenerationTransitionResult(

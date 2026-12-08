@@ -17,9 +17,17 @@ ROUTE_MANIFEST = (
     {"method": "GET", "path": "/routes", "summary": "List available HTTP JSON endpoints"},
     {"method": "GET", "path": "/api/epoch/status", "summary": "Current generation version, config_hash, and slots"},
     {"method": "GET", "path": "/api/ledger", "summary": "Hash-chained publish/rollback ledger entries"},
+    {"method": "GET", "path": "/api/rules/queryable-slots", "summary": "Live queryable schedule set under the current rule bundle"},
+    {"method": "GET", "path": "/api/rules/receipts", "summary": "List verifiable rule-switch/rollback/recheck receipts"},
+    {"method": "GET", "path": "/api/rules/receipts/{receipt_id}", "summary": "Fetch one rule-switch receipt"},
+    {"method": "GET", "path": "/api/rules/receipts/{receipt_id}/verify", "summary": "Re-verify receipt hash, ledger chain, and live reconciliation"},
     {"method": "POST", "path": "/api/deltas/ingest", "summary": "Ingest incremental charge-lot deltas"},
     {"method": "POST", "path": "/api/leakrate/revoke", "summary": "Revoke overlapping slots on pressure-rise violation"},
+    {"method": "POST", "path": "/api/leakrate/recheck", "summary": "Submit a late leak-rate recheck and get its governed-schedule receipt"},
     {"method": "POST", "path": "/api/slots/search", "summary": "Multi-signal RRF search + batch-invariant calibration"},
+    {"method": "POST", "path": "/api/rules/switch", "summary": "Switch leak limit/recall weights/calibration params with a reconciled receipt"},
+    {"method": "POST", "path": "/api/rules/rollback", "summary": "Roll back rules and slots to a generation with a receipt"},
+    {"method": "POST", "path": "/api/rules/receipts/verify", "summary": "Verify a receipt by id (hash, ledger chain, live slot reconciliation)"},
     {"method": "POST", "path": "/api/epoch/transition", "summary": "Advance policy or rollback to target generation"},
     {"method": "POST", "path": "/api/ledger/export", "summary": "Atomic fsync+replace JSON export of audit ledger"},
     {"method": "POST", "path": "/api/eval/run", "summary": "Offline MRR/NDCG@k/Recall@k evaluation"},
@@ -63,6 +71,10 @@ class FurnaceHttpHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path == "/api/rule-receipts":
+            path = "/api/rules/receipts"
+        elif path.startswith("/api/rule-receipts/"):
+            path = "/api/rules/receipts/" + path[len("/api/rule-receipts/"):]
         if path == "/healthz":
             state = self.orchestrator.gen_vault.current_state()
             verify = self.orchestrator.ledger.verify_chain()
@@ -105,10 +117,42 @@ class FurnaceHttpHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path == "/api/rules/queryable-slots":
+            self._send_json(HTTPStatus.OK, self.orchestrator.live_queryable_slots())
+            return
+        if path == "/api/rules/receipts":
+            kind = self.headers.get("X-Receipt-Kind", "") or None
+            receipts = self.orchestrator.list_rule_receipts(kind=kind)
+            self._send_json(HTTPStatus.OK, {"receipts": receipts, "count": len(receipts)})
+            return
+        if path.startswith("/api/rules/receipts/"):
+            suffix = path[len("/api/rules/receipts/"):]
+            if suffix.endswith("/verify"):
+                receipt_id = suffix[: -len("/verify")]
+                report = self.orchestrator.verify_rule_receipt(receipt_id)
+                status = HTTPStatus.OK if report.get("found") else HTTPStatus.NOT_FOUND
+                self._send_json(status, report)
+                return
+            receipt_id = suffix
+            receipt = self.orchestrator.get_rule_receipt(receipt_id)
+            if receipt is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "RECEIPT_NOT_FOUND", "receipt_id": receipt_id},
+                )
+                return
+            self._send_json(HTTPStatus.OK, receipt)
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path == "/api/policy/switch":
+            path = "/api/rules/switch"
+        elif path == "/api/leakrate/rechecks":
+            path = "/api/leakrate/recheck"
+        elif path == "/api/rule-receipts/verify":
+            path = "/api/rules/receipts/verify"
         try:
             body = self._read_json_body()
             if path == "/api/deltas/ingest":
@@ -129,6 +173,72 @@ class FurnaceHttpHandler(BaseHTTPRequestHandler):
                 res = self.orchestrator.revoke_leak_incident(body, expected_version=expected_ver)
                 status = HTTPStatus.CONFLICT if not res["generation"]["accepted"] else HTTPStatus.OK
                 self._send_json(status, res)
+                return
+
+            if path == "/api/leakrate/recheck":
+                if isinstance(body.get("records"), list):
+                    receipts = [self.orchestrator.submit_leak_recheck(record) for record in body["records"]]
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"count": len(receipts), "recheck_receipts": receipts},
+                    )
+                    return
+                res = self.orchestrator.submit_leak_recheck(body)
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/rules/switch":
+                updates = body.get("policy_updates")
+                if updates is None and isinstance(body.get("rules"), dict):
+                    updates = body["rules"]
+                if updates is None:
+                    updates = {
+                        key: body[key]
+                        for key in (
+                            "max_leak_rate_pa_per_h",
+                            "rrf_k",
+                            "hotzone_weight",
+                            "sparse_weight",
+                            "ips_decay_gamma",
+                            "ips_min_propensity",
+                            "calibrator_temperature",
+                            "welford_eps",
+                            "feature_weights",
+                            "policy_version",
+                        )
+                        if key in body
+                    }
+                if not isinstance(updates, dict) or not updates:
+                    raise ValueError("policy_updates must be a non-empty object")
+                res = self.orchestrator.switch_rules(
+                    policy_updates=updates,
+                    expected_version=body.get("expected_version"),
+                    reason=str(body.get("reason", "http_rule_switch")),
+                    policy_version=body.get("policy_version") or None,
+                    receipt_id=body.get("receipt_id"),
+                )
+                status = HTTPStatus.CONFLICT if not res.get("accepted") else HTTPStatus.OK
+                self._send_json(status, res)
+                return
+
+            if path == "/api/rules/rollback":
+                if "target_version" not in body:
+                    raise ValueError("target_version is required for rule rollback")
+                res = self.orchestrator.rollback(
+                    target_version=int(body["target_version"]),
+                    expected_version=body.get("expected_version"),
+                )
+                status = HTTPStatus.CONFLICT if not res.get("accepted") else HTTPStatus.OK
+                self._send_json(status, res)
+                return
+
+            if path == "/api/rules/receipts/verify":
+                receipt_id = body.get("receipt_id")
+                if not receipt_id:
+                    raise ValueError("receipt_id is required")
+                report = self.orchestrator.verify_rule_receipt(str(receipt_id))
+                status = HTTPStatus.OK if report.get("found") else HTTPStatus.NOT_FOUND
+                self._send_json(status, report)
                 return
 
             if path == "/api/slots/search":

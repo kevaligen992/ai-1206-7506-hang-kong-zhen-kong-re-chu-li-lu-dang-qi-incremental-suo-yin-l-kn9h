@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import Iterable, Mapping, Sequence
 
 from ..furnace_delta_stream import ChargeSlotDelta, parse_utc_timestamp
 from .contracts import (
@@ -12,6 +12,12 @@ from .contracts import (
     RevocationSnapshot,
     RevocationTombstone,
 )
+
+RULE_SWITCH_INCIDENT_PREFIX = "RULE-SWITCH:"
+RECHECK_INCIDENT_PREFIX = "RECHECK:"
+RULE_THRESHOLD_REASON_TIGHTENED = "rule_threshold_tightened"
+RULE_THRESHOLD_REASON_RELAXED = "rule_threshold_relaxed"
+SLOT_BASELINE_REASON = "slot_leak_rate_exceeded"
 
 
 def half_open_windows_overlap(start_a: float, end_a: float, start_b: float, end_b: float) -> bool:
@@ -133,6 +139,83 @@ class LeakRateRevokerService:
                 del self._tombstones[sid]
                 removed += 1
         return removed
+
+    def apply_rule_threshold_switch(
+        self,
+        new_max_leak_rate_pa_per_h: float,
+        exited_slots: Sequence[ChargeSlotDelta],
+        lifted_slot_ids: Iterable[str],
+        receipt_ref: str,
+    ) -> list[RevocationTombstone]:
+        """Move threshold-owned tombstones to a new rule limit.
+
+        ``exited_slots`` are already-computed schedules whose baseline leak now
+        exceeds the tightened limit and which are not yet tombstoned.
+        ``lifted_slot_ids`` are rule/baseline tombstones whose recorded
+        measurement is within a relaxed limit.  Window-incident tombstones are
+        never lifted here because they record an independent safety event.
+        The caller is responsible for optimistic-lock/conflict rollback via
+        :meth:`capture_snapshot` / :meth:`restore_snapshot`.
+        """
+        if not math.isfinite(new_max_leak_rate_pa_per_h) or new_max_leak_rate_pa_per_h <= 0.0:
+            raise ValueError("new_max_leak_rate_pa_per_h must be positive finite")
+        self.max_leak_rate_pa_per_h = float(new_max_leak_rate_pa_per_h)
+        created: list[RevocationTombstone] = []
+        for slot in sorted(exited_slots, key=lambda s: s.slot_id):
+            if slot.slot_id in self._tombstones:
+                continue
+            tomb = RevocationTombstone(
+                slot_id=slot.slot_id,
+                furnace_id=slot.furnace_id.strip().upper(),
+                incident_id=f"{RULE_SWITCH_INCIDENT_PREFIX}{receipt_ref}",
+                measured_leak_pa_per_h=float(slot.leak_rate_pa_per_h),
+                threshold_pa_per_h=float(new_max_leak_rate_pa_per_h),
+                start_utc=slot.start_utc,
+                end_utc=slot.end_utc,
+                reason=RULE_THRESHOLD_REASON_TIGHTENED,
+            )
+            self._tombstones[slot.slot_id] = tomb
+            created.append(tomb)
+        for sid in tuple(lifted_slot_ids):
+            self._tombstones.pop(sid, None)
+        return created
+
+    def apply_recheck_revocation(
+        self,
+        recheck_id: str,
+        governed_slots: Sequence[ChargeSlotDelta],
+        measured_leak_pa_per_h: float,
+        threshold_pa_per_h: float,
+    ) -> list[RevocationTombstone]:
+        """Add recheck-provenance tombstones for governed slots that breach."""
+        if not math.isfinite(measured_leak_pa_per_h) or measured_leak_pa_per_h < 0.0:
+            raise ValueError(f"invalid measured_leak_pa_per_h={measured_leak_pa_per_h}")
+        created: list[RevocationTombstone] = []
+        for slot in sorted(governed_slots, key=lambda s: s.slot_id):
+            if slot.slot_id in self._tombstones:
+                continue
+            tomb = RevocationTombstone(
+                slot_id=slot.slot_id,
+                furnace_id=slot.furnace_id.strip().upper(),
+                incident_id=f"{RECHECK_INCIDENT_PREFIX}{recheck_id}",
+                measured_leak_pa_per_h=float(measured_leak_pa_per_h),
+                threshold_pa_per_h=float(threshold_pa_per_h),
+                start_utc=slot.start_utc,
+                end_utc=slot.end_utc,
+                reason="leak_recheck_exceeded",
+            )
+            self._tombstones[slot.slot_id] = tomb
+            created.append(tomb)
+        return created
+
+    @staticmethod
+    def is_threshold_owned_tombstone(tombstone: RevocationTombstone) -> bool:
+        """Whether a tombstone may be reconciled by a later threshold change."""
+        return (
+            tombstone.reason in {RULE_THRESHOLD_REASON_TIGHTENED, RULE_THRESHOLD_REASON_RELAXED}
+            or tombstone.reason == SLOT_BASELINE_REASON
+            or tombstone.incident_id.startswith(RULE_SWITCH_INCIDENT_PREFIX)
+        )
 
     def active_tombstones(self) -> dict[str, RevocationTombstone]:
         return dict(self._tombstones)
